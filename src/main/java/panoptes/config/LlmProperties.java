@@ -1,8 +1,12 @@
 package panoptes.config;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
-import java.util.List;
+
+import panoptes.llm.ModelTier;
 
 /**
  * Configuration properties binding for the Large Language Model (LLM) integration.
@@ -16,11 +20,35 @@ import java.util.List;
 @Configuration
 @ConfigurationProperties(prefix = "panoptes.llm")
 public class LlmProperties {
-    private List<String> apiKeys;
-    private List<String> models;
+    private List<String> apiKeys = new ArrayList<>();
+    private Models models = new Models();
+    private int maxConcurrentRequests = 4;
+
+    public static class Models {
+        private List<String> smart = new ArrayList<>();
+        private List<String> fast = new ArrayList<>();
+
+        public List<String> getSmart() { return smart; }
+        public void setSmart(List<String> smart) { this.smart = smart; }
+        public List<String> getFast() { return fast; }
+        public void setFast(List<String> fast) { this.fast = fast; }
+    }
+
+    public List<String> getModelsForTier(ModelTier tier) {
+        if (tier == ModelTier.FAST && models.getFast() != null && !models.getFast().isEmpty()) {
+            return models.getFast();
+        }
+        if (models.getSmart() != null && !models.getSmart().isEmpty()) {
+            return models.getSmart();
+        }
+        // Fallback
+        return models.getFast();
+    }
 
     public List<String> getApiKeys() { return apiKeys; }
     public void setApiKeys(List<String> apiKeys) { this.apiKeys = apiKeys; }
-    public List<String> getModels() { return models; }
-    public void setModels(List<String> models) { this.models = models; }
+    public Models getModels() { return models; }
+    public void setModels(Models models) { this.models = models; }
+    public int getMaxConcurrentRequests() { return maxConcurrentRequests; }
+    public void setMaxConcurrentRequests(int maxConcurrentRequests) { this.maxConcurrentRequests = maxConcurrentRequests; }
 }

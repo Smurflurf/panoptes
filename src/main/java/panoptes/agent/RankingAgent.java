@@ -1,5 +1,6 @@
 package panoptes.agent;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -16,6 +17,7 @@ import com.google.genai.types.Type.Known;
 import panoptes.dto.DetailedResult;
 import panoptes.dto.ValidatedResult;
 import panoptes.llm.GeminiClient;
+import panoptes.llm.ModelTier;
 
 /**
  * The critical evaluator of academic sources.
@@ -38,16 +40,13 @@ public class RankingAgent extends AbstractAgent {
         super(
             geminiClient, 
             "Ranker", 
+            ModelTier.FAST,
             """
             You objectively evaluate the usefulness of academic papers for answering a specific research question.
-            CRITICAL RULES - THIS IS A CROSS-DISCIPLINARY SEARCH ENGINE:
-            - A paper from a completely different field might be highly relevant if the methodologies or concepts are transferable.
-            - NEVER score a paper 0 just because it belongs to a different discipline.
-            
-            SCORING GUIDE:
-            75-100: Direct match with robust methodology and high impact.
-            30-74: Tangential/Serendipitous match. Offers conceptual analogies or out-of-the-box inspiration.
-            0-29: Irrelevant garbage, highly questionable methodology, or no conceptual overlap.
+            CRITICAL RULES - FUNCTIONAL ISOMORPHISM VS. SUPERFICIAL METAPHOR:
+            - Direct domain matches with robust methodology score 75-100.
+            - Cross-disciplinary papers ONLY score 30-74 if they share a CONCRETE MATHEMATICAL, ALGORITHMIC, or MECHANISTIC ISOMORPHISM (i.e., they functionally solve the exact same structural problem with a transferable method).
+            - STRICT ANTI-BS RULE: If a paper from a different field is only metaphorically, linguistically, or superficially similar without a concrete transferable mechanism, you MUST score it below 20 so it gets discarded! Do NOT reward far-fetched analogies.
             """
         );
         this.mapper = mapper;
@@ -58,12 +57,23 @@ public class RankingAgent extends AbstractAgent {
             return List.of();
         }
 
+        // Process in batches of 50 so we never have to drop papers for space reasons and don't overflow JSON output
+        List<RankEvaluation> allEvaluations = new ArrayList<>();
+        int batchSize = 50;
+
+        for (int i = 0; i < results.size(); i += batchSize) {
+            List<ValidatedResult> batch = results.subList(i, Math.min(i + batchSize, results.size()));
+            allEvaluations.addAll(rankBatch(question, batch, language));
+        }
+
+        return allEvaluations;
+    }
+
+    private List<RankEvaluation> rankBatch(String question, List<ValidatedResult> batch, String language) {
         StringBuilder prompt = new StringBuilder("Research Question: " + question + "\n\nCandidates:\n");
         
-        for (ValidatedResult v : results) {
+        for (ValidatedResult v : batch) {
             DetailedResult r = v.originalResult();
-            
-            // Fill the prompt with all information of a paper
             prompt.append("ID: ").append(r.id()).append("\n")
                   .append("Title: ").append(r.title()).append("\n")
                   .append("Year: ").append(v.publicationYear() != null ? v.publicationYear() : "Unknown").append("\n")
@@ -72,7 +82,6 @@ public class RankingAgent extends AbstractAgent {
                   .append("Abstract: ").append(r.summary()).append("\n\n");
         }
 
-        // 1. Setup a stable ARRAY schema.
         Schema itemSchema = Schema.builder()
             .type(Known.OBJECT)
             .properties(Map.of(
@@ -82,31 +91,27 @@ public class RankingAgent extends AbstractAgent {
             .required(List.of("id", "score"))
             .build();
 
-        // 2. Build the JSON Array schema
         Schema jsonSchema = Schema.builder()
                 .type(Known.ARRAY)
                 .items(itemSchema)
                 .build();
 
         String sysPrompt = """
-                You objectively evaluate academic papers based on RELEVANCE and TRUSTWORTHINESS.
+                You objectively evaluate academic papers based on RELEVANCE, MECHANISTIC EQUIVALENCE, and TRUSTWORTHINESS.
                 CRITICAL RULES:
-                1. BE CRITICAL OF PEER REVIEW & AGE: A 'Peer Reviewed: YES' flag is a good baseline, but it does NOT guarantee high quality! If a paper is older than 10 years and has less than 5 citations, heavily PENALIZE its score (drop it to the 10-30 range), unless it is the ONLY paper answering the prompt. Always consider the publication year!
-                2. PREPRINTS NEED CITATIONS: If a paper is 'NO (Preprint)', it MUST have a high 'Citation Count' to be trusted.
-                3. SERENDIPITY: Papers from different fields are allowed if concepts are transferable.
-                4. EXHAUSTIVE SCORING: You must provide an object containing 'id' and 'score' for EVERY single candidate.
+                1. BE CRITICAL OF PEER REVIEW & AGE: If a paper is older than 10 years and has less than 5 citations, heavily PENALIZE its score (drop it to the 10-25 range), unless it is the ONLY paper answering the prompt.
+                2. PREPRINTS NEED CITATIONS OR DIRECT PRECISION: If a paper is 'NO (Preprint)', be extra critical of vague claims.
+                3. MECHANISM OVER METAPHOR: Only score cross-disciplinary papers >= 30 if the underlying mechanism/math actually does the same thing. Purely metaphorical overlap MUST be scored < 20.
+                4. EXHAUSTIVE SCORING: Provide an object containing 'id' and 'score' for EVERY single candidate.
                 """;
         
         String json = executePonder(sysPrompt + "\n\n" + prompt.toString(), null, jsonSchema, language);
 
         try {
-            // Parse the array of objects: [ {"id": "-123...", "score": 85}, ... ]
             List<Map<String, Object>> parsedList = mapper.readValue(json, new TypeReference<List<Map<String, Object>>>() {});
-            
             return parsedList.stream()
                     .map(map -> new RankEvaluation(String.valueOf(map.get("id")), ((Number) map.get("score")).intValue()))
                     .collect(Collectors.toList());
-                    
         } catch (Exception e) {
             log.error("CRITICAL PARSE ERROR IN RANKING AGENT! Raw JSON was:\n{}", json, e);
             return List.of(); 

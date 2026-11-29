@@ -1,13 +1,17 @@
 package panoptes.service.orchestrator;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
@@ -49,6 +53,12 @@ public class QaOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(QaOrchestrator.class);
     
+    // Robuste Regex, die alle <cite>-Varianten sicher erkennt
+    private static final Pattern CITE_ID_PATTERN = Pattern.compile(
+            "`?\\\\?<cite\\b[^>]*id=[\"']([^\"']+)[\"'][^>]*>", 
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
+
     private final CitationQaAgent citationQaAgent;
     private final LogicalFallacyQaAgent logicQaAgent;
     private final RevisionAgent revisionAgent;
@@ -90,14 +100,14 @@ public class QaOrchestrator {
                 log.warn("Section QA failed for {} on attempt {}:\n{}", sectionTitle, attempt, result.feedback());
                 
                 if (attempt == maxRetries) {
-                    sseService.sendUpdate(context.getJobId(), "Max QA attempts reached. Forcing Editor to ruthlessly delete hallucinated claims...");
+                    sseService.sendUpdate(context.getJobId(), "Max QA attempts reached. Forcing Editor to ruthlessly fix or delete invalid claims...");
                     currentContent = revisionAgent.rewriteWithFacts(result.cleanedContent(), result.feedback(), List.of(), context.getLanguage());
                 } else {
-                    sseService.sendUpdate(context.getJobId(), "QA Failed! Auditor detected hallucination or gap. Triggering corrective research...");
+                    sseService.sendUpdate(context.getJobId(), "QA Failed! Triggering corrective verification research & abstract check...");
                     List<PlanStep> correctiveSteps = qaCorrectionPlanner.planCorrection(currentContent, result.feedback(), context.getLanguage());
                     List<String> newFacts = investigationOrchestrator.executeStandardSearch(context, correctiveSteps);
                     
-                    sseService.sendUpdate(context.getJobId(), "QA Research complete. Rewriting section with new empirical facts...");
+                    sseService.sendUpdate(context.getJobId(), "QA Research complete. Rewriting section with original abstracts & new empirical facts...");
                     currentContent = revisionAgent.rewriteWithFacts(result.cleanedContent(), result.feedback(), newFacts, context.getLanguage());
                 }
             }
@@ -163,34 +173,41 @@ public class QaOrchestrator {
 
             if (!anySectionFailed) {
                 jobService.saveArtifact(context.getJobId(), "QA/PASSED_GLOBAL_RedTeam_Att" + attempt + ".txt", globalLog.toString());
-                break; // Everything passed!
+                break;
             } else {
                 jobService.saveArtifact(context.getJobId(), "QA/FAILED_GLOBAL_RedTeam_Att" + attempt + ".txt", globalLog.toString());
             }
         }
         
-        return currentDraft;
+        return CitationUtil.enrichCiteTags(currentDraft, context.getPaperDatabase());
     }
     
     private QaEvaluationResult evaluateContent(ResearchContext context, String content) {
-        Pattern p = Pattern.compile("<cite id=\"([^\"]+)\"");
-        Matcher m = p.matcher(content);
+        Matcher m = CITE_ID_PATTERN.matcher(content);
         List<String> usedIds = new ArrayList<>();
-        String cleanedContent = content;
+        StringBuffer sb = new StringBuffer();
         
         while (m.find()) {
+            String fullTag = m.group();
             String rawId = m.group(1);
-            String cleanId = rawId.replace("–", "-").replace("—", "-");
+            String cleanId = rawId.replace("–", "-").replace("—", "-").trim();
             usedIds.add(cleanId);
             
+            // Nur innerhalb des <cite>-Tags ersetzen, niemals blind im gesamten Fließtext!
             if (!rawId.equals(cleanId)) {
-                cleanedContent = cleanedContent.replace(rawId, cleanId);
+                String fixedTag = fullTag.replace(rawId, cleanId);
+                m.appendReplacement(sb, Matcher.quoteReplacement(fixedTag));
+            } else {
+                m.appendReplacement(sb, Matcher.quoteReplacement(fullTag));
             }
         }
+        m.appendTail(sb);
+        String cleanedContent = sb.toString();
 
         List<ValidatedResult> sectionSources = new ArrayList<>();
         boolean failed = false;
         StringBuilder feedback = new StringBuilder();
+        Set<String> failedIdsForAbstractInjection = new LinkedHashSet<>();
 
         for (String id : usedIds.stream().distinct().toList()) {
             ValidatedResult vr = context.getPaperDatabase().get(id);
@@ -198,18 +215,37 @@ public class QaOrchestrator {
                 sectionSources.add(vr); 
             } else {
                 failed = true;
-                feedback.append("- ID [").append(id).append("] -> Valid: false\n")
-                        .append("  Reason: CRITICAL ERROR! This ID is hallucinated and does not exist in the database. You MUST completely remove the claim and the citation associated with it.\n\n");
+                feedback.append("- ID [").append(id).append("] -> Valid: FALSE\n")
+                        .append("  Reason: CRITICAL ERROR! This ID is hallucinated and does not exist in the database. You MUST completely remove the claim and the citation associated with it, or replace it with a verified new fact.\n\n");
             }
         }
 
         int batchSize = 30;
         for (int j = 0; j < sectionSources.size(); j += batchSize) {
             List<ValidatedResult> batch = sectionSources.subList(j, Math.min(j + batchSize, sectionSources.size()));
+            String jobId = context.getJobId();
             
-            // DEPLOY THE PANEL OF EXPERTS
-            Map<String, CitationQaAgent.QaEvaluation> citeEvals = citationQaAgent.verifyCitations(cleanedContent, batch, context.getInternalLanguage());
-            Map<String, LogicalFallacyQaAgent.QaEvaluation> logicEvals = logicQaAgent.verifyLogic(cleanedContent, batch, context.getInternalLanguage());
+            // Parallel execution of CitationAuditor and LogicAuditor
+            CompletableFuture<Map<String, CitationQaAgent.QaEvaluation>> citeFuture = CompletableFuture.supplyAsync(() -> {
+                MDC.put("jobId", jobId);
+                try {
+                    return citationQaAgent.verifyCitations(cleanedContent, batch, context.getInternalLanguage());
+                } finally {
+                    MDC.remove("jobId");
+                }
+            });
+
+            CompletableFuture<Map<String, LogicalFallacyQaAgent.QaEvaluation>> logicFuture = CompletableFuture.supplyAsync(() -> {
+                MDC.put("jobId", jobId);
+                try {
+                    return logicQaAgent.verifyLogic(cleanedContent, batch, context.getInternalLanguage());
+                } finally {
+                    MDC.remove("jobId");
+                }
+            });
+
+            Map<String, CitationQaAgent.QaEvaluation> citeEvals = citeFuture.join();
+            Map<String, LogicalFallacyQaAgent.QaEvaluation> logicEvals = logicFuture.join();
             
             for (ValidatedResult vr : batch) {
                 String paperId = vr.originalResult().id();
@@ -219,29 +255,31 @@ public class QaOrchestrator {
                 boolean isCiteValid = citeEval != null && citeEval.valid();
                 boolean isLogicValid = logicEval != null && logicEval.valid();
                 
-                // 1. Status (FAILED oder PASSED)
                 if (!isCiteValid || !isLogicValid) {
                     failed = true;
+                    failedIdsForAbstractInjection.add(paperId);
                     feedback.append("- ID [").append(paperId).append("] -> Valid: FALSE\n");
                 } else {
                     feedback.append("- ID [").append(paperId).append("] -> Valid: TRUE\n");
                 }
                 
-                // 2. Save the QA citation agents feedback log
-                if (citeEval != null) {
-                    feedback.append("  Citation Feedback: ").append(citeEval.reason()).append("\n");
-                } else {
-                    feedback.append("  Citation Feedback: [No feedback received]\n");
+                feedback.append("  Citation Feedback: ").append(citeEval != null ? citeEval.reason() : "[No feedback received]").append("\n");
+                feedback.append("  Logical Feedback: ").append(logicEval != null ? logicEval.reason() : "[No feedback received]").append("\n\n");
+            }
+        }
+
+        // BREAKTHROUGH 2: Dedupliziert die Original-Abstracts aller fehlgeschlagenen Paper anhängen,
+        // damit RevisionAgent und QaCorrectionPlanner den echten Wortlaut des Papers kennen!
+        if (!failedIdsForAbstractInjection.isEmpty()) {
+            feedback.append("\n--- ORIGINAL ABSTRACTS OF FLAGGED PAPERS (FOR ACCURATE CORRECTION) ---\n");
+            for (String failedId : failedIdsForAbstractInjection) {
+                ValidatedResult vr = context.getPaperDatabase().get(failedId);
+                if (vr != null && vr.originalResult() != null) {
+                    feedback.append("Paper ID [").append(failedId).append("]\n")
+                            .append("Title: ").append(vr.originalResult().title()).append("\n")
+                            .append("Peer-Reviewed: ").append(vr.isPeerReviewed() ? "YES" : "NO (Preprint)").append(" | Citations: ").append(vr.citationCount()).append("\n")
+                            .append("Original Abstract: ").append(vr.originalResult().summary()).append("\n\n");
                 }
-                
-                // 3. Save the QA logic agents feedback log
-                if (logicEval != null) {
-                    feedback.append("  Logical Feedback: ").append(logicEval.reason()).append("\n");
-                } else {
-                    feedback.append("  Logical Feedback: [No feedback received]\n");
-                }
-                
-                feedback.append("\n");
             }
         }
         

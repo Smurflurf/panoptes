@@ -18,31 +18,43 @@ import panoptes.dto.ValidatedResult;
  * </p>
  */
 public class CitationUtil {
-    
+
+	private static final String SAFE_ATTRS = "(?:\"(?:(?!</?cite\\b)[^\"\\r\\n])*\"|'(?:(?!</?cite\\b)[^'\\r\\n])*'|(?:(?!</?cite\\b)[^<>\"'\\r\\n]))*";
+
+    private static final Pattern CITE_PATTERN = Pattern.compile(
+            "`?\\\\?<cite\\b" + SAFE_ATTRS + "id=[\"']([^\"'\\r\\n<>]+)[\"']" + SAFE_ATTRS + "(?:/>|>(?:(?!</?cite\\b)[^<\\r\\n])*</cite>)`?",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern QUOTE_ATTR_PATTERN = Pattern.compile(
+            "quote\\s*=\\s*([\"'])(.*?)\\1",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
+
     /**
      * Injects hard, unhallucinated metadata into the XML tags for subsequent agents.
      */
     public static String enrichCiteTags(String text, Map<String, ValidatedResult> paperDatabase) {
         if (text == null || text.isBlank()) return text;
         
-        Pattern citePattern = Pattern.compile("`?\\\\?<cite\\b[^>]*id=[\"']([^\"']+)[\"'][^>]*>.*?</cite>`?", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-        Matcher m = citePattern.matcher(text);
+        Matcher m = CITE_PATTERN.matcher(text);
         StringBuffer sb = new StringBuffer();
         
         while (m.find()) {
             String fullTag = m.group();
-            String id = m.group(1);
-            ValidatedResult vr = paperDatabase.get(id);
+            String rawId = m.group(1);
+            String cleanId = normalizeId(rawId);
+            ValidatedResult vr = paperDatabase.get(cleanId);
             
             if (vr != null) {
                 String quote = "";
-                Matcher qm = Pattern.compile("quote\\s*=\\s*[\"'](.*?)[\"']", Pattern.DOTALL).matcher(fullTag);
+                Matcher qm = QUOTE_ATTR_PATTERN.matcher(fullTag);
                 if (qm.find()) {
-                    quote = qm.group(1).replace("\"", "&quot;")
-                                       .replace("'", "&#39;")
+                    quote = qm.group(2).replace("\"", "&quot;")
                                        .replace("<", "&lt;")
                                        .replace(">", "&gt;")
-                                       .replaceAll("[\\r\\n]+", " ");
+                                       .replaceAll("[\\r\\n]+", " ")
+                                       .trim();
                 }
                 
                 String year = vr.publicationYear() != null ? String.valueOf(vr.publicationYear()) : "Unknown";
@@ -50,7 +62,7 @@ public class CitationUtil {
                 String cit = String.valueOf(vr.citationCount());
                 String source = vr.verificationSource() != null ? vr.verificationSource() : "Unknown"; 
 
-                String newTag = "<cite id=\"" + id + "\" year=\"" + year + "\" peer_reviewed=\"" + pr + 
+                String newTag = "<cite id=\"" + cleanId + "\" year=\"" + year + "\" peer_reviewed=\"" + pr + 
                                 "\" citations=\"" + cit + "\" source=\"" + source + "\" quote=\"" + quote + "\"></cite>";
                 m.appendReplacement(sb, Matcher.quoteReplacement(newTag));
             } else {
@@ -59,5 +71,10 @@ public class CitationUtil {
         }
         m.appendTail(sb);
         return sb.toString();
+    }
+
+    public static String normalizeId(String id) {
+        if (id == null) return "";
+        return id.replace("–", "-").replace("—", "-").trim();
     }
 }

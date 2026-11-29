@@ -11,6 +11,7 @@ import com.google.genai.types.Schema;
 import com.google.genai.types.Type.Known;
 
 import panoptes.llm.GeminiClient;
+import panoptes.llm.ModelTier;
 
 /**
  * The structural architect of the literature review.
@@ -26,24 +27,25 @@ public class OutlineAgent extends AbstractAgent {
     private final ObjectMapper mapper;
 
     public OutlineAgent(GeminiClient geminiClient, ObjectMapper mapper) {
-        super(geminiClient, "Architect", """
+        super(geminiClient, "Architect", ModelTier.SMART, """
                 You are the Chief Architect of a scientific literature review. 
-                Read the collected raw research facts and create a structured blueprint (outline) for the report.
+                Read the collected raw research facts (which include both primary findings and adversarial Red-Team counter-reports) and create a structured blueprint (outline) for the report.
                 
                 CRITICAL RULES:
-                1. DEPTH OVER BREADTH & DOMAIN SEGREGATION: Do not try to cover every single discipline if they don't fit. Group facts strictly by their scientific disciplines. Do NOT force vastly different fields (e.g., Quantum Physics, Sociology, Algorithms, Biology) into a unified theory unless the sources explicitly bridge them! Keep boundaries clear.
-                2. DEDICATED CRITIQUE SECTION: Instead of criticizing methodologies in every single paragraph, create ONE dedicated section near the end called 'Methodological Limitations & Disciplinary Boundaries' where you discuss weak sources, un-peer-reviewed preprints, and the dangers of conflating different disciplines.
-                3. SERENDIPITY & CONCEPTUAL PARALLELS: If there are interesting cross-disciplinary connections (e.g., animal biology offering insights for AI), dedicate a section to 'Theoretical Synthesis'. CRITICAL: In your 'instructions' for this section, you MUST explicitly order the writer to frame these connections as "speculative analogies", "conceptual parallels", or "historical baselines", and NEVER as direct empirical evidence for the main topic!
-                4. NARRATIVE OF SCIENTIFIC DEBATE, CHRONOLOGY & UNRESOLVED CONTROVERSIES: Look closely at the facts. Do they contradict each other? Do some facts have [HISTORICAL PARADIGM] or [WEAK/NICHE EVIDENCE] warnings, while others are recent and highly cited? If yes, DO NOT flatten them into a neutral list. You MUST structure the outline as a chronological scientific debate. Furthermore, if facts show an unresolved debate with contradictory modern papers (e.g., some claiming a method is beneficial, others claiming it causes collapse), you MUST instruct the writer to explicitly frame it as an "ongoing controversy" or "mixed evidence". Do not let the outline flip-flop between absolute statements!
-                5. NO REPETITIVE STRUCTURES: Do not use the same narrative arc for every section. Let the content dictate the structure.
+                1. DEPTH OVER BREADTH & NO MINI-SECTIONS (CRITICAL): Never create a section if there is only enough material for 2-3 sentences! Every section MUST be backed by substantial evidence from multiple assigned Fact Reports. If a sub-topic has very little evidence, merge it into a broader section.
+                2. FACT ROUTING ('assigned_fact_indices'): Each input report is numbered (e.g., '--- Fact Report 1 ---', '--- Fact Report 2 ---'). For EVERY section you plan, you MUST specify the exact 1-based integers in 'assigned_fact_indices' that belong to this section. 
+                   - A Fact Report may be assigned to more than one section ONLY if strictly necessary (e.g., once in a domain chapter and once in 'Methodological Limitations'). Otherwise, keep chapters cleanly separated so writers don't repeat each other!
+                3. DEDICATED CRITIQUE SECTION: Create ONE dedicated section near the end called 'Methodological Limitations & Disciplinary Boundaries' (in the target language) and assign the relevant adversarial counter-reports, weak preprints, and methodological critiques to it.
+                4. SERENDIPITY & CONCEPTUAL PARALLELS: If there are valid cross-disciplinary mechanisms, dedicate a section to 'Theoretical Synthesis' and explicitly order the writer in 'instructions' to frame them as functional analogies or methodological transfers, NEVER as direct domain proof.
+                5. NARRATIVE OF SCIENTIFIC DEBATE: Where adversarial reports directly challenge a main chapter's thesis, assign BOTH the supporting Fact Report AND the adversarial Counter-Report to that chapter, and instruct the writer to present the scientific controversy directly!
                 6. 'section_title': The heading for the section IN THE REQUESTED TARGET LANGUAGE (do NOT use markdown '#' here).
-                7. 'instructions': MUST BE IN ENGLISH! Write clear, strict English instructions on what facts this section must cover.
+                7. 'instructions': MUST BE IN ENGLISH! Write clear, strict English instructions on what facts and debates this section must cover.
                 """);
         this.mapper = mapper;
     }
 
     public List<SectionPlan> createOutline(String coreIdea, List<String> facts, String language) {
-        StringBuilder prompt = new StringBuilder("Core Idea: " + coreIdea + "\n\nCollected Facts from Investigators:\n");
+        StringBuilder prompt = new StringBuilder("Core Idea: " + coreIdea + "\n\nCollected Facts & Counter-Reports from Investigators:\n");
         for (int i = 0; i < facts.size(); i++) {
             prompt.append("--- Fact Report ").append(i + 1).append(" ---\n").append(facts.get(i)).append("\n\n");
         }
@@ -54,9 +56,14 @@ public class OutlineAgent extends AbstractAgent {
                         .type(Known.OBJECT)
                         .properties(Map.of(
                                 "section_title", Schema.builder().type(Known.STRING).build(),
-                                "instructions", Schema.builder().type(Known.STRING).build()
+                                "instructions", Schema.builder().type(Known.STRING).build(),
+                                "assigned_fact_indices", Schema.builder()
+                                        .type(Known.ARRAY)
+                                        .items(Schema.builder().type(Known.INTEGER).build())
+                                        .description("1-based indices of the Fact Reports assigned to this specific section")
+                                        .build()
                         ))
-                        .required(List.of("section_title", "instructions"))
+                        .required(List.of("section_title", "instructions", "assigned_fact_indices"))
                         .build())
                 .build();
 
@@ -68,5 +75,9 @@ public class OutlineAgent extends AbstractAgent {
         }
     }
 
-    public record SectionPlan(String section_title, String instructions) {}
+    public record SectionPlan(
+            String section_title, 
+            String instructions, 
+            List<Integer> assigned_fact_indices
+    ) {}
 }

@@ -1,6 +1,8 @@
 package panoptes.service.orchestrator;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -55,10 +57,10 @@ public class InvestigationOrchestrator {
     private final ObjectMapper objectMapper;
     private final JobService jobService;
     
-	public InvestigationOrchestrator(IdeenatlasApiClient apiClient, PaperValidationService validationService,
-			RankingAgent rankingAgent, InvestigatorAgent investigatorAgent,
-			AdversarialInvestigatorAgent adversarialAgent, SseService sseService, ObjectMapper objectMapper,
-			JobService jobService) {
+    public InvestigationOrchestrator(IdeenatlasApiClient apiClient, PaperValidationService validationService,
+            RankingAgent rankingAgent, InvestigatorAgent investigatorAgent,
+            AdversarialInvestigatorAgent adversarialAgent, SseService sseService, ObjectMapper objectMapper,
+            JobService jobService) {
         this.apiClient = apiClient;
         this.validationService = validationService;
         this.rankingAgent = rankingAgent;
@@ -72,11 +74,11 @@ public class InvestigationOrchestrator {
     public List<String> executeStandardSearch(ResearchContext context, List<PlanStep> steps) {
         List<CompletableFuture<String>> futures = steps.stream().map((PlanStep step) -> 
             CompletableFuture.supplyAsync(() -> {
-                MDC.put("jobId", context.getJobId()); // Set MDC per thread
+                MDC.put("jobId", context.getJobId());
                 try {
                     sseService.sendUpdate(context.getJobId(), "Investigating: " + step.question());
                     
-                    List<ValidatedResult> topResults = fetchAndValidate(context, step, 75, 30);
+                    List<ValidatedResult> topResults = fetchAndValidate(context, step, 150, 30);
                     
                     if (!topResults.isEmpty()) {
                         String contextAwareQuestion = "Context: " + context.getRawInput() + "\nSpecific sub-question: " + step.question();
@@ -90,7 +92,6 @@ public class InvestigationOrchestrator {
             }, ioExecutor)
         ).toList();
 
-        // Wait for all results and filter out nulls
         List<String> results = futures.stream()
                 .map(CompletableFuture::join)
                 .filter(Objects::nonNull)
@@ -107,8 +108,7 @@ public class InvestigationOrchestrator {
                 try {
                     sseService.sendUpdate(context.getJobId(), "Challenging claims: " + step.question());
                     
-                    // For counter-research, a smaller pool (50) and higher threshold (40) is sufficient
-                    List<ValidatedResult> topResults = fetchAndValidate(context, step, 50, 40);
+                    List<ValidatedResult> topResults = fetchAndValidate(context, step, 150, 40);
                     
                     if (!topResults.isEmpty()) {
                         String rawOutput = adversarialAgent.investigateCounterClaims(draftContext, step.question(), topResults, context.getInternalLanguage());
@@ -134,36 +134,146 @@ public class InvestigationOrchestrator {
         List<DetailedResult> rawApiResults = apiClient.search(step.vectorQuery());
         if (rawApiResults == null || rawApiResults.isEmpty()) return List.of();
 
-        List<DetailedResult> uniqueApiResults = rawApiResults.stream()
-            .collect(Collectors.toMap(
-                r -> r.title().toLowerCase().trim(),
-                r -> new DetailedResult(r.id(), r.title(), r.summary(), r.score(), r.contentUrl()),
-                (existing, replacement) -> existing
-            )).values().stream().toList();
+        // 1. Lokale Deduplizierung nach exaktem Titel vor der Validierung
+        Map<String, DetailedResult> uniqueByTitle = new LinkedHashMap<>();
+        for (DetailedResult r : rawApiResults) {
+            if (r.title() != null) {
+                uniqueByTitle.putIfAbsent(
+                    r.title().toLowerCase().trim(),
+                    new DetailedResult(r.id(), r.title(), r.summary(), r.score(), r.contentUrl())
+                );
+            }
+        }
 
-        // Run OpenAlex validation requests in parallel within this task
-        List<ValidatedResult> validatedResults = uniqueApiResults.parallelStream()
+        // 2. Parallele OpenAlex/Crossref-Validierung über Virtual Threads
+        List<CompletableFuture<ValidatedResult>> validationFutures = uniqueByTitle.values().stream()
                 .limit(limit)
-                .map(validationService::validatePaper)
-                .filter(v -> !v.isRetracted())
-                // Duplicate killer
-                .filter(v -> {
-                    String uniqueKey = (v.doi() != null && !v.doi().isBlank()) ? 
-                                       v.doi() : 
-                                       v.originalResult().title().toLowerCase().replaceAll("[^a-z0-9]", "");
-                    return context.getGloballySeenDois().add(uniqueKey); // Returns false if already present
-                })
-                .peek(v -> context.getPaperDatabase().put(v.originalResult().id(), v)) // SHARED DATABASE
+                .map(r -> CompletableFuture.supplyAsync(() -> {
+                    MDC.put("jobId", context.getJobId());
+                    try {
+                        ValidatedResult existing = context.getPaperDatabase().get(r.id());
+                        if (existing != null) {
+                            return existing;
+                        }
+                        return validationService.validatePaper(r);
+                    } finally {
+                        MDC.remove("jobId");
+                    }
+                }, ioExecutor))
                 .toList();
 
-        List<RankingAgent.RankEvaluation> evals = rankingAgent.rankWithValidation(step.question(), validatedResults, context.getInternalLanguage());
+        // 3. Sammeln + 95% Abstract-Deduplizierung (bevorzugt Peer-Reviewed gegenüber Preprint-Zwilling!)
+        Map<String, ValidatedResult> candidatesByUniqueKey = new LinkedHashMap<>();
+        for (CompletableFuture<ValidatedResult> future : validationFutures) {
+            ValidatedResult v = future.join();
+            if (v == null || v.isRetracted()) continue;
+
+            context.getPaperDatabase().put(v.originalResult().id(), v);
+            String uniqueKey = getUniquePaperKey(v);
+
+            // Überspringen, falls exakt dieses Paper (oder ein >=95% Abstract-Zwilling!) schon in einem früheren Schritt genutzt wurde
+            if (context.getGloballySeenDois().contains(uniqueKey) 
+                    || context.getUsedPaperIds().contains(v.originalResult().id())
+                    || isAbstractAlreadyUsed(v, context)) {
+                continue;
+            }
+
+            // Prüfen, ob im aktuellen Batch schon ein >=95% Abstract-Zwilling liegt
+            String twinKeyInBatch = findAbstractTwinKey(v, candidatesByUniqueKey);
+            if (twinKeyInBatch != null) {
+                ValidatedResult existingTwin = candidatesByUniqueKey.get(twinKeyInBatch);
+                // Behalte die Version mit Peer-Review (oder mehr Zitationen)!
+                if (isBetterValidated(v, existingTwin)) {
+                    candidatesByUniqueKey.remove(twinKeyInBatch);
+                    candidatesByUniqueKey.put(uniqueKey, v);
+                }
+            } else {
+                candidatesByUniqueKey.putIfAbsent(uniqueKey, v);
+            }
+        }
+
+        List<ValidatedResult> candidatesForRanking = List.copyOf(candidatesByUniqueKey.values());
+        if (candidatesForRanking.isEmpty()) {
+            return List.of();
+        }
+
+        // 4. Ranking für diese spezifische Forschungsfrage
+        List<RankingAgent.RankEvaluation> evals = rankingAgent.rankWithValidation(
+                step.question(), candidatesForRanking, context.getInternalLanguage()
+        );
         
+        Map<String, ValidatedResult> candidateById = candidatesForRanking.stream()
+                .collect(Collectors.toMap(v -> v.originalResult().id(), v -> v, (a, b) -> a));
+
+        // 5. Erst NACH bestandenem Ranking (>= minScore) als verwendet sperren
         return evals.stream()
                 .filter(eval -> eval.score() >= minScore)
-                .map(eval -> validatedResults.stream().filter(v -> v.originalResult().id().equals(eval.id())).findFirst().orElse(null))
+                .map(eval -> candidateById.get(eval.id()))
                 .filter(Objects::nonNull)
-                .filter(v -> context.getUsedPaperIds().add(v.originalResult().id())) 
+                .filter(v -> context.getGloballySeenDois().add(getUniquePaperKey(v)))
+                .filter(v -> context.getUsedPaperIds().add(v.originalResult().id()))
                 .collect(Collectors.toList());
+    }
+
+    private boolean isAbstractAlreadyUsed(ValidatedResult candidate, ResearchContext context) {
+        String candidateAbstract = candidate.originalResult().summary();
+        if (candidateAbstract == null || candidateAbstract.isBlank()) return false;
+
+        for (String usedId : context.getUsedPaperIds()) {
+            ValidatedResult usedPaper = context.getPaperDatabase().get(usedId);
+            if (usedPaper != null && usedPaper.originalResult() != null) {
+                if (isAbstractFuzzyMatch(candidateAbstract, usedPaper.originalResult().summary(), 0.95)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String findAbstractTwinKey(ValidatedResult candidate, Map<String, ValidatedResult> currentBatch) {
+        String candidateAbstract = candidate.originalResult().summary();
+        if (candidateAbstract == null || candidateAbstract.isBlank()) return null;
+
+        for (Map.Entry<String, ValidatedResult> entry : currentBatch.entrySet()) {
+            String otherAbstract = entry.getValue().originalResult().summary();
+            if (isAbstractFuzzyMatch(candidateAbstract, otherAbstract, 0.95)) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    private boolean isBetterValidated(ValidatedResult candidate, ValidatedResult existing) {
+        if (candidate.isPeerReviewed() && !existing.isPeerReviewed()) return true;
+        if (!candidate.isPeerReviewed() && existing.isPeerReviewed()) return false;
+        return candidate.citationCount() > existing.citationCount();
+    }
+
+    private boolean isAbstractFuzzyMatch(String abs1, String abs2, double threshold) {
+        if (abs1 == null || abs2 == null || abs1.isBlank() || abs2.isBlank()) return false;
+
+        String norm1 = abs1.toLowerCase().replaceAll("[^a-z0-9]", "");
+        String norm2 = abs2.toLowerCase().replaceAll("[^a-z0-9]", "");
+        if (norm1.equals(norm2)) return true;
+
+        java.util.Set<String> set1 = new java.util.HashSet<>(java.util.Arrays.asList(abs1.toLowerCase().replaceAll("[^\\p{L}\\p{N} ]", "").split("\\s+")));
+        java.util.Set<String> set2 = new java.util.HashSet<>(java.util.Arrays.asList(abs2.toLowerCase().replaceAll("[^\\p{L}\\p{N} ]", "").split("\\s+")));
+
+        if (set1.isEmpty() || set2.isEmpty()) return false;
+
+        int overlap = 0;
+        for (String w : set1) {
+            if (set2.contains(w)) overlap++;
+        }
+
+        double score = (double) overlap / Math.max(set1.size(), set2.size());
+        return score >= threshold;
+    }
+
+    private String getUniquePaperKey(ValidatedResult v) {
+        return (v.doi() != null && !v.doi().isBlank())
+                ? v.doi().toLowerCase().trim()
+                : v.originalResult().title().toLowerCase().replaceAll("[^a-z0-9]", "");
     }
     
     private void snapshotDatabase(ResearchContext context) {

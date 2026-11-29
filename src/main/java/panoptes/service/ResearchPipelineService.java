@@ -16,7 +16,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.genai.types.Part;
 
 import panoptes.agent.CoherenceAgent;
-import panoptes.agent.EpistemicEditorAgent;
 import panoptes.agent.IdeaExtractionAgent;
 import panoptes.agent.IdeaExtractionAgent.ExtractedIdea;
 import panoptes.agent.ImplicationAgent;
@@ -66,7 +65,6 @@ public class ResearchPipelineService {
     private final OutlineAgent outlineAgent; 
     private final SectionWriterAgent sectionWriterAgent; 
     private final RedTeamAgent redTeamAgent;
-    private final EpistemicEditorAgent epistemicEditorAgent;
     private final SilverPlateAgent silverPlateAgent;
     private final TldrAgent tldrAgent;
     
@@ -81,7 +79,7 @@ public class ResearchPipelineService {
     public ResearchPipelineService(IdeaExtractionAgent ideaExtractionAgent, PlanAgent planAgent,
                                    ImplicationAgent implicationAgent, CoherenceAgent coherenceAgent,
                                    OutlineAgent outlineAgent, SectionWriterAgent sectionWriterAgent, 
-                                   RedTeamAgent redTeamAgent, EpistemicEditorAgent epistemicEditorAgent,
+                                   RedTeamAgent redTeamAgent,
                                    SilverPlateAgent silverPlateAgent, TldrAgent tldrAgent,
                                    InvestigationOrchestrator searchOrchestrator, QaOrchestrator qaOrchestrator,
                                    GeminiClient geminiClient, SseService sseService, 
@@ -93,7 +91,6 @@ public class ResearchPipelineService {
         this.outlineAgent = outlineAgent;
         this.sectionWriterAgent = sectionWriterAgent;
         this.redTeamAgent = redTeamAgent;
-        this.epistemicEditorAgent = epistemicEditorAgent;
         this.silverPlateAgent = silverPlateAgent;
         this.tldrAgent = tldrAgent;
         this.searchOrchestrator = searchOrchestrator;
@@ -106,7 +103,6 @@ public class ResearchPipelineService {
 
     @Async
     public void executeDeepResearchAsync(String jobId, String rawInput, List<UploadedFile> files, String language) {
-        // Set the log file context for this main thread
         MDC.put("jobId", jobId);
         long startTime = System.currentTimeMillis();
         
@@ -154,39 +150,39 @@ public class ResearchPipelineService {
             List<String> coherentFacts = filterCoherentFacts(allFacts, coherentIndices, jobId);
 
             // ==========================================
-            // PHASE 4: OUTLINING & DRAFTING
+            // PHASE 4: PRE-OUTLINE ADVERSARIAL RED TEAMING
             // ==========================================
-            sseService.sendUpdate(jobId, "Architecting the final report structure...");
-            List<SectionPlan> outline = outlineAgent.createOutline(context.getCoreIdea(), coherentFacts, language);
-            jobService.saveArtifact(jobId, "03_outline.json", objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(outline));
+            sseService.sendUpdate(jobId, "Red Teaming: Analyzing gathered findings for blind spots & counter-evidence before outlining...");
+            String combinedFindingsSoFar = String.join("\n\n", coherentFacts);
+            List<PlanStep> adversarialSteps = redTeamAgent.analyzeAndPlan(context.getCoreIdea(), combinedFindingsSoFar, language);
 
-            sseService.sendUpdate(jobId, "Drafting " + outline.size() + " sections sequentially...");
-            String assembledDraft = draftAndVerifySections(context, outline, coherentFacts);
-
-            // ==========================================
-            // PHASE 5: ADVERSARIAL RED TEAMING
-            // ==========================================
-            sseService.sendUpdate(jobId, "Red Teaming: Sighting draft for weaknesses...");
-            List<PlanStep> adversarialSteps = redTeamAgent.analyzeAndPlan(context.getCoreIdea(), assembledDraft, language);
-            String finalReportText = assembledDraft;
+            List<String> fullDialecticalFacts = new ArrayList<>(coherentFacts);
 
             if (adversarialSteps != null && !adversarialSteps.isEmpty()) {
-                jobService.saveArtifact(jobId, "04_red_team_plan.json", objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(adversarialSteps));
+                jobService.saveArtifact(jobId, "03_red_team_plan.json", objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(adversarialSteps));
                 sseService.sendUpdate(jobId, "Devil's Advocate: Executing counter-research on " + adversarialSteps.size() + " weak points...");
                 
-                // New dedicated search loop for counter-evidence
-                List<String> contradictionReports = searchOrchestrator.executeAdversarialSearch(context, adversarialSteps, assembledDraft);
+                List<String> contradictionReports = searchOrchestrator.executeAdversarialSearch(context, adversarialSteps, combinedFindingsSoFar);
 
                 if (!contradictionReports.isEmpty()) {
-                    sseService.sendUpdate(jobId, "Epistemic Editing: Weaving counter-evidence and scientific debate into the draft...");
-                    String editedDraft = epistemicEditorAgent.edit(assembledDraft, contradictionReports, language);
-                    
-                    // Final Global QA Pass (After Red Teaming)
-                    finalReportText = qaOrchestrator.performGlobalRedTeamQa(context, editedDraft);
+                    for (String counterReport : contradictionReports) {
+                        fullDialecticalFacts.add("[ADVERSARIAL COUNTER-EVIDENCE / CRITIQUE REPORT]\n" + counterReport);
+                    }
+                    jobService.saveArtifact(jobId, "03.5_red_team_counter_reports.txt", String.join("\n\n---\n\n", contradictionReports));
                 } else {
-                    sseService.sendUpdate(jobId, "Red Teaming complete: No robust counter-evidence found. Draft stands.");
+                    sseService.sendUpdate(jobId, "Red Teaming complete: No robust counter-evidence found.");
                 }
             }
+
+            // ==========================================
+            // PHASE 5: OUTLINING & DRAFTING (WITH THESIS + ANTITHESIS)
+            // ==========================================
+            sseService.sendUpdate(jobId, "Architecting the final report structure (integrating findings & counter-evidence)...");
+            List<SectionPlan> outline = outlineAgent.createOutline(context.getCoreIdea(), fullDialecticalFacts, language);
+            jobService.saveArtifact(jobId, "04_outline.json", objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(outline));
+
+            sseService.sendUpdate(jobId, "Drafting and verifying " + outline.size() + " sections sequentially...");
+            String finalReportText = draftAndVerifySections(context, outline, fullDialecticalFacts);
 
             // ==========================================
             // PHASE 6: FINALIZATION & FORMATTING
@@ -203,27 +199,29 @@ public class ResearchPipelineService {
         }
     }
 
-    private String draftAndVerifySections(ResearchContext context, List<SectionPlan> outline, List<String> coherentFacts) {
+    private String draftAndVerifySections(ResearchContext context, List<SectionPlan> outline, List<String> allDialecticalFacts) {
         List<String> writtenSections = new ArrayList<>();
         StringBuilder previousDraft = new StringBuilder();
 
         for (int i = 0; i < outline.size(); i++) {
             SectionPlan currentPlan = outline.get(i);
-            
-            // Pass all plans that come AFTER the current section
             List<SectionPlan> upcomingPlans = outline.subList(i + 1, outline.size());
             
-            sseService.sendUpdate(context.getJobId(), "Drafting section: " + currentPlan.section_title());
+            sseService.sendUpdate(context.getJobId(), "Drafting section (" + (i + 1) + "/" + outline.size() + "): " + currentPlan.section_title());
             
-            // Pass the full text history, the current plan, and the future outline
-            String sectionContent = sectionWriterAgent.writeSection(currentPlan, upcomingPlans, previousDraft.toString(), coherentFacts, context.getLanguage());
+            // Passes previousDraft (for coherence) + only the section-assigned facts from allDialecticalFacts!
+            String sectionContent = sectionWriterAgent.writeSection(currentPlan, upcomingPlans, previousDraft.toString(), allDialecticalFacts, context.getLanguage());
 
-            // Run strict QA on the written section
+            // Strict QA + Corrective Verification Search + Abstract Check on every section
             String verifiedContent = qaOrchestrator.performSectionQa(context, currentPlan.section_title(), sectionContent);
             
             String formattedSection = "## " + currentPlan.section_title() + "\n\n" + verifiedContent;
             writtenSections.add(formattedSection);
-            previousDraft.append(formattedSection).append("\n\n");
+
+            // Für previousDraft (Kontext für nachfolgende Kapitel) entfernen wir die schweren <cite>-XML-Tags.
+            // Das spart ~40% Tokens und verhindert, dass spätere Kapitel Zitate aus früheren Kapiteln abschreiben!
+            String cleanProseForContext = formattedSection.replaceAll("`?\\\\?<cite\\b[^>]*(?:/>|>.*?</cite>)`?", "");
+            previousDraft.append(cleanProseForContext).append("\n\n");
         }
         
         return String.join("\n\n", writtenSections);
@@ -232,42 +230,35 @@ public class ResearchPipelineService {
     private void finalizeReport(ResearchContext context, String finalReportText, long startTime) throws Exception {
         String jobId = context.getJobId();
         
-        // 1. FIRST: Silver Plate Agent (Executive Answer)
         sseService.sendUpdate(jobId, "Formulating Executive Answer...");
         SilverPlateAgent.SilverResult silverResult = silverPlateAgent.deliverAnswer(context.getCoreIdea(), finalReportText, context.getLanguage());
         jobService.saveArtifact(jobId, "05_silver_plate_reasoning.txt", "Reasoning:\n" + silverResult.reasoning());
 
-        // 2. THEN: TLDR Agent (Focusing on the Executive Answer)
         sseService.sendUpdate(jobId, "Drafting executive summary (TLDR)...");
         String tldrContext = "EXECUTIVE ANSWER TO THE RESEARCH QUESTION:\n" + silverResult.executiveAnswer() + "\n\nFULL REPORT CONTEXT:\n" + finalReportText;
         TldrAgent.TldrResult tldrResult = tldrAgent.generateTldr(tldrContext, context.getLanguage());
         jobService.saveArtifact(jobId, "title.txt", tldrResult.shortTitle());
 
-        // 3. Assembly
         StringBuilder finalReportBuilder = new StringBuilder();
-        
-        // TLDR
         finalReportBuilder.append("<div class=\"tldr-box\"><strong>TL;DR:</strong> ").append(tldrResult.tldr()).append("</div>\n\n");
         
-        // Silver Plate Answer
         if (!silverResult.executiveAnswer().isBlank()) {
             sseService.sendUpdate(jobId, "Adding Executive Answer to draft...");
+
+            String cleanExecAnswer = silverResult.executiveAnswer()
+                    .replace("\r\n", "\n")
+                    .trim();
             finalReportBuilder.append("> **Research Question:** *").append(context.getCoreIdea().trim().replace("\n", " "))
                               .append("*\n>\n> **Executive Answer:**\n> ")
-                              .append(silverResult.executiveAnswer().replace("\n", "\n> ")).append("\n\n---\n\n");
+                              .append(cleanExecAnswer.replace("\n", "\n> ")).append("\n\n---\n\n");
         }
         
-        // Main Text
         finalReportBuilder.append(finalReportText);
         String finalWithTldr = finalReportBuilder.toString();
         jobService.saveArtifact(jobId, "06_raw_draft_with_headers.md", finalWithTldr);
 
         log.debug("Exporting complete literature database...");
-        
-        // Transform all collected and verified papers into a clean JSON
         String bibliographyJson = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(context.getPaperDatabase().values());
-        
-        // Save the complete database in the main folder
         jobService.saveArtifact(jobId, "bibliography_database.json", bibliographyJson);
         
         sseService.sendUpdate(jobId, "Formatting citations, quotes and bibliography...");
@@ -286,10 +277,7 @@ public class ResearchPipelineService {
     }
 
     private void saveInputs(ResearchContext context) {
-        // ZUERST: RAW TEXT INPUT in the /input/ folder
         jobService.saveArtifact(context.getJobId(), "input/00_raw_input.txt", "Raw Input:\n" + context.getRawInput());
-        
-        // ZWEITENS: ALL FILES (Audio, PDF) in the /input/ folder
         if (context.getFiles() != null) {
             for (UploadedFile file : context.getFiles()) {
                 String safeName = file.filename() != null ? file.filename() : "upload.bin";
@@ -311,23 +299,21 @@ public class ResearchPipelineService {
 
     private List<String> filterCoherentFacts(List<String> allFacts, List<Integer> coherentIndices, String jobId) {
         List<String> coherentFacts = new ArrayList<>();
-        List<String> droppedFacts = new ArrayList<>(); // List for deleted facts
+        List<String> droppedFacts = new ArrayList<>();
         
         for (int i = 0; i < allFacts.size(); i++) {
             if (coherentIndices.contains(i)) {
                 coherentFacts.add(allFacts.get(i));
             } else {
-                droppedFacts.add(allFacts.get(i)); // Save what was thrown out
+                droppedFacts.add(allFacts.get(i));
             }
         }
         
-        // Fallback: If the LLM was too strict and deleted everything, keep all facts
         if (coherentFacts.isEmpty()) {
             coherentFacts.addAll(allFacts);
-            droppedFacts.clear(); // Nothing was deleted
+            droppedFacts.clear();
         }
 
-        // Better report for the file
         StringBuilder coherenceReport = new StringBuilder();
         coherenceReport.append("Kept ").append(coherentFacts.size()).append(" out of ").append(allFacts.size()).append(" facts.\n\n");
 
@@ -340,7 +326,6 @@ public class ResearchPipelineService {
             coherenceReport.append("No facts were dropped. All were deemed relevant.");
         }
 
-        // Save the detailed report
         jobService.saveArtifact(jobId, "02.5_coherence_filtered_facts.txt", coherenceReport.toString());
         return coherentFacts;
     }

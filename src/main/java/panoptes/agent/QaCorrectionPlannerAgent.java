@@ -12,6 +12,7 @@ import com.google.genai.types.Type.Known;
 
 import panoptes.dto.PlanStep;
 import panoptes.llm.GeminiClient;
+import panoptes.llm.ModelTier;
 
 /**
  * The tactical research planner deployed during Quality Assurance (QA) failures.
@@ -34,16 +35,20 @@ public class QaCorrectionPlannerAgent extends AbstractAgent {
     private final ObjectMapper mapper;
 
     public QaCorrectionPlannerAgent(GeminiClient geminiClient, ObjectMapper mapper) {
-        super(geminiClient, "QaCorrectionPlanner", """
-        You are a targeted research planner working for a Quality Assurance (QA) panel.
-        A drafted section just failed QA because of hallucinations, category errors, or missing logical baselines.
-        Your ONLY job is to read the failed draft and the QA feedback, and generate highly specific search queries to find the CORRECT information, empirical data, or missing context to fix the text.
-        
-        CRITICAL RULES:
-        1. Only generate a few focused steps. Keep it highly focused on the exact error mentioned in the feedback.
-        2. 'question': Formulate a clear question addressing the gap IN THE REQUESTED LANGUAGE.
-        3. 'vector_query': IN ENGLISH, write a dense abstract-style statement predicting the correct facts or looking for the empirical baselines that were missing.
-        """);
+        super(
+       		geminiClient, 
+       		"QaCorrectionPlanner", 
+       		ModelTier.FAST,
+       		"""
+       		You are a targeted research planner working for a Quality Assurance (QA) panel.
+	        A drafted section just failed QA because of hallucinations, category errors, or missing logical baselines.
+	        Your ONLY job is to read the failed draft and the QA feedback, and generate highly specific search queries to find the CORRECT information, empirical data, or missing context to fix the text.
+	        
+	        CRITICAL RULES:
+	        1. Only generate a few focused steps. Keep it highly focused on the exact error mentioned in the feedback.
+	        2. 'question': Formulate a clear question addressing the gap IN THE REQUESTED LANGUAGE.
+	        3. 'vector_query': IN ENGLISH, write a dense abstract-style statement predicting the correct facts or looking for the empirical baselines that were missing.
+	        """);
         this.mapper = mapper;
     }
 

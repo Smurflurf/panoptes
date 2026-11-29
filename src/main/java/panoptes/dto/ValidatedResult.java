@@ -1,5 +1,7 @@
 package panoptes.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
 /**
  * A comprehensive wrapper linking a raw Ideenatlas search result with robust academic metadata.
  * <p>
@@ -10,6 +12,7 @@ package panoptes.dto;
  * validation services like OpenAlex.
  * </p>
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record ValidatedResult(
         DetailedResult originalResult,
         String doi,
@@ -17,5 +20,7 @@ public record ValidatedResult(
         int citationCount,
         boolean isRetracted,
         Integer publicationYear,
-        String verificationSource
+        String verificationSource,
+        String authors,
+        String venue
 ) {}

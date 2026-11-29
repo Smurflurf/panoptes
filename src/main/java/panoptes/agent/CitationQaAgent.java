@@ -43,6 +43,8 @@ public class CitationQaAgent extends AbstractAgent {
     }
     
     public Map<String, QaEvaluation> verifyCitations(String draftText, List<ValidatedResult> citedSources, String language) {
+    	if (citedSources == null || citedSources.isEmpty()) return Map.of();
+    	
         StringBuilder prompt = new StringBuilder("--- DRAFT TEXT TO VERIFY ---\n")
                 .append(draftText).append("\n\n--- SOURCE ABSTRACTS ---\n");
                 

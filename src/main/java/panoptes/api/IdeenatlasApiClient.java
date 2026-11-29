@@ -1,16 +1,17 @@
 package panoptes.api;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Semaphore;
+
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 import panoptes.dto.DetailedResult;
 import panoptes.dto.JsonApiResponseDto;
-
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 
 /**
  * The dedicated API client for communicating with the external <a href="https://ideenatlas.eu">Ideenatlas</a> search engine.
@@ -34,6 +35,7 @@ import java.util.Map;
 public class IdeenatlasApiClient {
 
     private final RestClient restClient;
+    private final Semaphore apiConcurrencyLimiter = new Semaphore(1, true);
 
     public IdeenatlasApiClient() {
         this.restClient = RestClient.builder()
@@ -46,60 +48,73 @@ public class IdeenatlasApiClient {
             return List.of();
         }
 
-        Map<String, String> body = Map.of("query", query);
+        Map<String, Object> body = Map.of(
+                "query", query,
+                "rerank", false
+        );
         int maxRetries = 8;
 
-        for (int i = 0; i < maxRetries; i++) {
+        try {
+            apiConcurrencyLimiter.acquire();
             try {
-                JsonApiResponseDto response = restClient.post()
-                        .uri("/api/search")
-                        .body(body)
-                        .retrieve()
-                        .body(JsonApiResponseDto.class);
+                for (int i = 0; i < maxRetries; i++) {
+                    try {
+                        JsonApiResponseDto response = restClient.post()
+                                .uri("/api/search")
+                                .body(body)
+                                .retrieve()
+                                .body(JsonApiResponseDto.class);
 
-                if (response == null) {
-                    return List.of();
-                }
-
-                // Map to deduplicate results based on their paper-ID
-                Map<String, DetailedResult> allPapers = new LinkedHashMap<>();
-
-                // 1. add direct matches
-                if (response.detailedSimilarResults() != null) {
-                    response.detailedSimilarResults().forEach(paper -> allPapers.put(paper.id(), paper));
-                }
-
-                // 2. add papers from similar clusters
-                if (response.similarTopicFields() != null) {
-                    response.similarTopicFields().forEach(cluster -> {
-                        if (cluster.results() != null) {
-                            cluster.results().forEach(paper -> allPapers.put(paper.id(), paper));
+                        if (response == null) {
+                            return List.of();
                         }
-                    });
-                }
 
-                // 3. add papers from serendipitous clusters
-                if (response.serendipitousConnections() != null) {
-                    response.serendipitousConnections().forEach(cluster -> {
-                        if (cluster.results() != null) {
-                            cluster.results().forEach(paper -> allPapers.put(paper.id(), paper));
+                        Map<String, DetailedResult> allPapers = new LinkedHashMap<>();
+
+                        // 1. add direct matches
+                        if (response.detailedSimilarResults() != null) {
+                            response.detailedSimilarResults().forEach(paper -> allPapers.put(paper.id(), paper));
                         }
-                    });
-                }
 
-                return new ArrayList<>(allPapers.values());
+                        // 2. add papers from similar clusters
+                        if (response.similarTopicFields() != null) {
+                            response.similarTopicFields().forEach(cluster -> {
+                                if (cluster.results() != null) {
+                                    cluster.results().forEach(paper -> allPapers.put(paper.id(), paper));
+                                }
+                            });
+                        }
 
-            } catch (HttpClientErrorException.TooManyRequests e) {
-                System.out.println("Rate limit hit for query. Waiting " + (i + 1) + " seconds...");
-                try {
-                    Thread.sleep(1000L * (i + 1));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+                        // 3. add papers from serendipitous clusters
+                        if (response.serendipitousConnections() != null) {
+                            response.serendipitousConnections().forEach(cluster -> {
+                                if (cluster.results() != null) {
+                                    cluster.results().forEach(paper -> allPapers.put(paper.id(), paper));
+                                }
+                            });
+                        }
+
+                        Thread.sleep(1050L);
+                        return new ArrayList<>(allPapers.values());
+
+                    } catch (HttpClientErrorException.TooManyRequests e) {
+                        long waitMs = 1500L * (i + 1);
+                        System.out.println("Rate limit hit for query. Waiting " + waitMs + " ms...");
+                        Thread.sleep(waitMs);
+                    } catch (Exception e) {
+                        System.err.println("API Error on ideenatlas.eu (Attempt " + (i + 1) + "): " + e.getMessage());
+                        if (i < 2) {
+                            Thread.sleep(2000L * (i + 1));
+                        } else {
+                            break;
+                        }
+                    }
                 }
-            } catch (Exception e) {
-                System.err.println("API Error on ideenatlas.eu: " + e.getMessage());
-                break;
+            } finally {
+                apiConcurrencyLimiter.release();
             }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         }
         return List.of();
     }

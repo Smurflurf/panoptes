@@ -14,6 +14,7 @@ import com.google.genai.types.Schema;
 import com.google.genai.types.Type.Known;
 
 import panoptes.llm.GeminiClient;
+import panoptes.llm.ModelTier;
 
 /**
  * The curator of the gathered knowledge base.
@@ -29,19 +30,25 @@ public class CoherenceAgent extends AbstractAgent {
     private final ObjectMapper mapper;
 
     public CoherenceAgent(GeminiClient geminiClient, ObjectMapper mapper) {
-        super(geminiClient, "CoherenceOfficer", """
-        You are the Chief Coherence Officer. Your curation sets the foundation for the entire research report.
-        
-        CRITICAL RULES:
-        1. EMBRACE SERENDIPITY (CROSS-DISCIPLINARY THINKING): Do NOT remove a fact simply because it originates from a wildly different scientific discipline! The core philosophy of this system is to find hidden, cross-disciplinary connections. If a fact connects thermodynamics to neuroscience, or quantum physics to biology, KEEP IT.
-        2. FILTER ONLY PURE NOISE: You must ONLY remove facts that are complete garbage, result from obvious search engine errors (e.g., a paper about 'Internet Routing' in a query about 'Brain Routing'), or have absolutely zero conceptual, mathematical, or metaphorical overlap with the core idea.
-        3. ALLOW CREATIVE SYNTHESIS: If a distant fact offers a fascinating analogy, a mathematical isomorphism, or a provocative hypothesis, it is extremely valuable. Keep it! The downstream writers and editors are strictly instructed to frame these connections honestly as 'analogies' and 'hypotheses' rather than proven facts, so you do not need to fear bold ideas causing hallucinations. Let the serendipity flow.
-        4. EXHAUSTIVE EVALUATION: You MUST evaluate every single fact index provided to you. For each fact, output whether to keep it (true) or drop it (false), along with a brief reasoning.
-        """);
-        this.mapper = mapper;
+        super(
+        	geminiClient, 
+        	"CoherenceOfficer", 
+			ModelTier.FAST,
+			"""
+			You are the Chief Coherence Officer. Your curation sets the foundation for the entire research report.
+
+			CRITICAL RULES:
+			1. EMBRACE SERENDIPITY (CROSS-DISCIPLINARY THINKING): Do NOT remove a fact simply because it originates from a wildly different scientific discipline! The core philosophy of this system is to find hidden, cross-disciplinary connections. If a fact connects thermodynamics to neuroscience, or quantum physics to biology, KEEP IT.
+			2. FILTER ONLY PURE NOISE: You must ONLY remove facts that are complete garbage, result from obvious search engine errors (e.g., a paper about 'Internet Routing' in a query about 'Brain Routing'), or have absolutely zero conceptual, mathematical, or metaphorical overlap with the core idea.
+			3. ALLOW CREATIVE SYNTHESIS: If a distant fact offers a fascinating analogy, a mathematical isomorphism, or a provocative hypothesis, it is extremely valuable. Keep it! The downstream writers and editors are strictly instructed to frame these connections honestly as 'analogies' and 'hypotheses' rather than proven facts, so you do not need to fear bold ideas causing hallucinations. Let the serendipity flow.
+			4. EXHAUSTIVE EVALUATION: You MUST evaluate every single fact index provided to you. For each fact, output whether to keep it (true) or drop it (false), along with a brief reasoning.
+			""");
+        	this.mapper = mapper;
     }
 
     public List<Integer> filterCoherentFacts(String coreIdea, List<String> allFacts, String language) {
+    	if (allFacts == null || allFacts.isEmpty()) return List.of();
+    	
         StringBuilder prompt = new StringBuilder("Core Idea: " + coreIdea + "\n\nCollected Facts:\n");
         
         Map<String, Schema> dynamicProperties = new HashMap<>();

@@ -1,16 +1,12 @@
 package panoptes.agent;
 
-import java.util.List;
-import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.springframework.stereotype.Service;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.genai.types.Schema;
-import com.google.genai.types.Type.Known;
-
 import panoptes.llm.GeminiClient;
+import panoptes.llm.ModelTier;
 
 /**
  * The objective executive analyst.
@@ -24,53 +20,59 @@ import panoptes.llm.GeminiClient;
 @Service
 public class SilverPlateAgent extends AbstractAgent {
 
-    private final ObjectMapper mapper;
+    private static final Pattern REASONING_PATTERN = Pattern.compile(
+            "<reasoning>(.*?)</reasoning>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
+    private static final Pattern ANSWER_PATTERN = Pattern.compile(
+            "<executive_answer>(.*?)</executive_answer>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
 
-    public SilverPlateAgent(GeminiClient geminiClient, ObjectMapper mapper) {
-        super(geminiClient, "SilverPlate", """
+    public SilverPlateAgent(GeminiClient geminiClient) {
+        super(geminiClient, "SilverPlate", ModelTier.SMART, """
                 You are a highly nuanced, objective Executive Analyst. 
                 Your job is to compare a user's initial Research Question with the final, validated Research Report and provide a definitive 'Silver Plate' Executive Answer.
                 
                 CRITICAL RULES:
-                1. THE SILVER PLATE ANSWER: Provide an objective, fact-based, direct answer to the user's prompt based entirely on the report. Do not summarize the whole document (that is the TLDR's job). Answer the specific question!
-                2. SEPARATE METAPHOR FROM MECHANISM (CRITICAL): If the user uses a flawed biological or physical metaphor (e.g., "drugging an LLM like LSD") but proposes a functionally valid machine learning mechanism (e.g., "runtime structural interventions"), DO NOT simply debunk the entire premise! Explicitly state that while the literal metaphor is biologically/physically flawed, the underlying computational methodology has empirical merit (or vice versa).
-                3. NO SYCOPHANCY & AVOID STRAWMAN DEBUNKING: If the premise is entirely false on all levels, or if a user asks for a 'bidirectional transfer' but the evidence only shows a one-way transfer, STATE EXACTLY THAT. Do not pretend evidence exists just to agree with the prompt. HOWEVER, if the user asks about a highly speculative or sci-fi concept (e.g., 'conscious galaxies', 'inception-like universe'), do NOT treat it as a mainstream physics hypothesis that was 'falsified'. Instead, clarify that it is a fascinating mathematical/conceptual analogy that lacks a physical mechanism. Use precise epistemic language (e.g., 'lacks physical basis' or 'is a formal analogy') rather than claiming to 'falsify' a metaphor.
-                4. BALANCED SYNTHESIS, MANDATORY CAVEAT & LOGICAL BASELINES: Read the ENTIRE report, especially the 'Methodological Limitations' section at the end. Do not base your answer only on dramatic early chapters. If there is a negative finding but a positive counter-example later in the text, present both sides. CRITICALLY: Your Executive Answer MUST structurally contain a prominent 'However,...' or 'Critically,...' section where you explicitly lay out the most devastating methodological limitation, lack of direct evidence, or scientific paradox found in the report. FURTHERMORE, identify logical blind spots: If the report claims a technology cannot reach a goal (e.g., human parity) due to strict physical limits, but the natural baseline (the human brain) is subject to those exact same limits, point out this logical asymmetry! DO NOT inflate a highly specific empirical study mentioned in the report (e.g., a specific visual test or a narrow cognitive experiment) into a universal law about all AI or all human cognition (Pars pro toto). NEVER give a purely optimistic or a logically flawed answer!
-                5. EVIDENCE PROPORTIONALITY (CRITICAL): Weigh claims strictly according to their underlying evidence! You MUST NEVER base your final Executive Answer primarily on a single, barely cited preprint (0-5 citations) to overturn a massive, established scientific consensus. Use weak or newly published sources only as "interesting new hypotheses" or "speculative outliers", but never as a foundational pillar of your core answer.
-                6. CROSS-CHAPTER REASONING: Actively look for hidden connections between different sections of the report. If Chapter A describes a hardware solution for biology, and Chapter B describes a similar hardware solution for NLP, synthesize this as a key finding!
-                7. CITATIONS: If you make claims in your answer, you MUST reuse the exact XML `<cite id="..." quote="...">` tags found in the report. Do NOT invent new citations.
-                8. GRAMMAR & INLINE CITATIONS: Write complete, grammatically correct sentences! Do NOT use the <cite> tag as a replacement for a noun, verb, or phrase. Place the <cite> tag IMMEDIATELY after the specific claim, fact, or metric it supports, even if this is in the middle of a sentence. Do NOT cluster multiple citations at the very end of a long sentence if they support different parts of it.
-                9. EPISTEMIC HUMILITY, HIDDEN METADATA & TOY MODELS (CRITICAL): The citations in the text contain hidden attributes (e.g., year="2023" peer_reviewed="NO" citations="0"). You MUST use these internally to evaluate the strength of a claim. NEVER state that a concept is "scientifically validated" or "proven" if the underlying evidence relies on 0-citation preprints, purely theoretical simulations, or lower-dimensional toy models (e.g., 2D or 3D spaces). Do not generalize highly specific toy models to macroscopic 4D reality without massive caveats! Explicitly differentiate between high-tier evidence (highly cited, peer-reviewed) and low-tier evidence (unverified preprints, speculative hypotheses). Use cautious framing like "simulations suggest" or "unverified models propose" for the latter. Do NOT place sensational numbers prominently in your answer if they come from weak sources!
+                1. THE SILVER PLATE ANSWER: Provide an objective, fact-based, direct answer to the user's prompt based entirely on the report. Structure your answer into 2-4 concise, clearly separated paragraphs (separated by blank lines) so it is easy to read.
+                2. SEPARATE METAPHOR FROM MECHANISM (CRITICAL): If the user uses a flawed biological or physical metaphor (e.g., "drugging an LLM like LSD") but proposes a functionally valid machine learning mechanism (e.g., "runtime structural interventions"), explicitly state that while the literal metaphor is biologically/physically flawed, the underlying computational methodology has empirical merit (or vice versa).
+                3. OBJECTIVE EPISTEMIC PRECISION: If the premise is false or only partially supported (e.g., one-way instead of bidirectional transfer), state exactly that. For highly speculative concepts, clarify that they represent formal or conceptual analogies lacking an established physical mechanism rather than claiming to 'falsify' a metaphor.
+                4. BALANCED SYNTHESIS, MANDATORY CAVEAT & LOGICAL BASELINES: Read the ENTIRE report, especially the 'Methodological Limitations' section at the end. Structurally include a prominent 'However,...' or 'Critically,...' paragraph laying out the most devastating methodological limitation, lack of direct evidence, or scientific paradox found in the report. Identify asymmetrical skepticism where a natural baseline shares the same physical limits. Preserve the narrow scope of individual studies.
+                5. EVIDENCE PROPORTIONALITY (CRITICAL): Weigh claims strictly according to their underlying evidence. Treat weak or newly published preprints (0-5 citations) only as preliminary hypotheses or speculative outliers, grounding your core conclusion in robust, peer-reviewed consensus.
+                6. CROSS-CHAPTER REASONING: Actively synthesize connections across different chapters of the report.
+                7. CITATIONS (EXACT FORMAT): When citing claims from the report, reuse the exact XML `<cite id="..." quote="..."></cite>` tags found in the report, always closing every tag cleanly with `></cite>`.
+                8. GRAMMAR & INLINE CITATIONS: Write complete, grammatically correct sentences and place each `<cite id="..." quote="..."></cite>` tag immediately after the specific claim it supports.
+                9. EPISTEMIC HUMILITY & HIDDEN METADATA: Use the hidden attributes in the report's citations (`year`, `peer_reviewed`, `citations`) internally to weigh evidence strength. Differentiate clearly between peer-reviewed consensus and preliminary preprints, simulations, or lower-dimensional toy models.
+                10. OUTPUT FORMAT (STRICT): Wrap your brief internal reasoning inside `<reasoning>...</reasoning>` tags and your final executive answer inside `<executive_answer>...</executive_answer>` tags.
                 """);
-        this.mapper = mapper;
     }
     
     public SilverResult deliverAnswer(String userQuestion, String finalReport, String language) {
         String prompt = "--- USER'S ORIGINAL RESEARCH QUESTION ---\n" + userQuestion + 
                         "\n\n--- FINAL VALIDATED REPORT ---\n" + finalReport +
-                        "\n\nTask: Generate the 'Silver Plate' Executive Answer.";
+                        "\n\nTask: Output your internal reasoning inside <reasoning>...</reasoning> and your final 'Silver Plate' Executive Answer inside <executive_answer>...</executive_answer>.";
 
-        Schema jsonSchema = Schema.builder()
-                .type(Known.OBJECT)
-                .properties(Map.of(
-                        "executive_answer", Schema.builder().type(Known.STRING).build(),
-                        "reasoning", Schema.builder().type(Known.STRING).description("Brief internal reasoning on how you formulated the answer").build()
-                ))
-                .required(List.of("executive_answer", "reasoning"))
-                .build();
-
-        String json = executePonder(prompt, null, jsonSchema, language);
-        
-        try {
-            JsonNode node = mapper.readTree(json);
-            return new SilverResult(
-                node.path("executive_answer").asText(""),
-                node.path("reasoning").asText("")
-            );
-        } catch (Exception e) {
-            System.err.println("SilverPlateAgent failed to parse JSON, falling back.");
-            return new SilverResult("", "JSON Parsing failed.");
+        // IMPORTANT: jsonSchema = null -> avoids JSON double-quote truncation inside <cite> tags and LaTeX \f eating!
+        String rawResponse = executePonder(prompt, null, null, language);
+        if (rawResponse == null || rawResponse.isBlank()) {
+            return new SilverResult("", "Empty response from SilverPlateAgent.");
         }
+
+        String reasoning = "";
+        Matcher rm = REASONING_PATTERN.matcher(rawResponse);
+        if (rm.find()) {
+            reasoning = rm.group(1).trim();
+        }
+
+        String executiveAnswer = "";
+        Matcher am = ANSWER_PATTERN.matcher(rawResponse);
+        if (am.find()) {
+            executiveAnswer = am.group(1).trim();
+        } else {
+            // Robust fallback if the LLM omitted the <executive_answer> wrapper tags
+            executiveAnswer = REASONING_PATTERN.matcher(rawResponse).replaceAll("").trim();
+        }
+
+        return new SilverResult(executiveAnswer, reasoning);
     }
     
     public record SilverResult(String executiveAnswer, String reasoning) {}

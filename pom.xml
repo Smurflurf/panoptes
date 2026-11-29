@@ -2,7 +2,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>de.simon</groupId>
   <artifactId>Panoptes</artifactId>
-  <version>5.3.1</version>
+  <version>5.4.1</version>
   <name>Panoptes</name>
   <description>Agentic Research Pipeline to interact with the Ideenatlas (https://ideenatlas.eu)</description>
   
@@ -44,7 +44,7 @@
 		<dependency>
 			<groupId>com.google.genai</groupId>
 			<artifactId>google-genai</artifactId>
-			<version>1.46.0</version>
+			<version>2.6.0</version>
 		</dependency>
 
 		<dependency>
